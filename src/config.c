@@ -33,6 +33,7 @@ extern int disable_gamepad;
 extern int swap_buttons;
 extern mouse_modes mouse_mode;
 extern int autostream;
+extern int enable_motion;
 
 extern ssize_t getline(char **buf, size_t *bufsiz, FILE *fp);
 
@@ -84,6 +85,7 @@ static struct option long_options[] = {
   {"swap_buttons", no_argument, NULL, 'B'},
   {"autostream", no_argument, NULL, 'C'},
   {"mouse_mode", required_argument, NULL, 'D'},
+  {"motion", no_argument, NULL, 'E'},
 #endif
   {"nomouseemulation", no_argument, NULL, '4'},
   {"pin", required_argument, NULL, '5'},
@@ -281,6 +283,9 @@ static void parse_argument(int c, char* value, PCONFIGURATION config) {
       mouse_mode = MOUSE_MODE_ABSOLUTE;
     else if (strcasecmp(value, "touchscreen") == 0)
       mouse_mode = MOUSE_MODE_TOUCHSCREEN;
+    break;
+  case 'E':
+    enable_motion = true;
     break;
 #endif
   case '4':

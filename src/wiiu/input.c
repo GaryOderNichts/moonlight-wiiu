@@ -1,4 +1,5 @@
 #include "../config.h"
+#include "../connection.h"
 #include "wiiu.h"
 
 #include <malloc.h>
@@ -15,6 +16,19 @@
 int disable_gamepad = 0;
 int swap_buttons = 0;
 mouse_modes mouse_mode = MOUSE_MODE_RELATIVE;
+int enable_motion = 0;
+
+// The GamePad is always the first controller when it's enabled
+#define GAMEPAD_CONTROLLER_NUMBER 0
+
+// VPAD reports acceleration in g and angular velocity in revolutions per second,
+// the host expects m/s^2 and deg/s
+#define VPAD_ACC_TO_MPS2 9.80665f
+#define VPAD_GYRO_TO_DPS 360.0f
+
+static int gamepad_arrival_sent = 0;
+static volatile int motion_accel_active = 0;
+static volatile int motion_gyro_active = 0;
 
 static char lastTouched = 0;
 static char touched = 0;
@@ -107,10 +121,60 @@ void handleTouch(VPADTouchData touch) {
   }
 }
 
+static void set_motion_event_state(uint16_t controllerNumber, uint8_t motionType, uint16_t reportRateHz)
+{
+  // Only the GamePad has motion sensors we can report
+  if (controllerNumber != GAMEPAD_CONTROLLER_NUMBER)
+    return;
+
+  // We report at the rate of the input thread, so only care if the host wants reports at all
+  switch (motionType) {
+    case LI_MOTION_TYPE_ACCEL:
+      motion_accel_active = reportRateHz != 0;
+      break;
+    case LI_MOTION_TYPE_GYRO:
+      motion_gyro_active = reportRateHz != 0;
+      break;
+  }
+}
+
+static void send_gamepad_arrival(short gamepad_mask)
+{
+  // Tell the host what the GamePad can do, so it can pick a matching controller to emulate.
+  // The triggers are digital and we don't handle rumble.
+  LiSendControllerArrivalEvent(GAMEPAD_CONTROLLER_NUMBER, gamepad_mask, LI_CTYPE_UNKNOWN,
+    A_FLAG | B_FLAG | X_FLAG | Y_FLAG |
+    UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+    LB_FLAG | RB_FLAG | LS_CLK_FLAG | RS_CLK_FLAG |
+    PLAY_FLAG | BACK_FLAG | SPECIAL_FLAG,
+    LI_CCAP_ACCEL | LI_CCAP_GYRO);
+}
+
+static void send_gamepad_motion(VPADStatus* vpad)
+{
+  // Convert from the VPAD axes to the ones Moonlight uses (the same as SDL):
+  // with the GamePad lying flat, x points right, y up out of the screen and z towards the player
+  if (motion_accel_active) {
+    LiSendControllerMotionEvent(GAMEPAD_CONTROLLER_NUMBER, LI_MOTION_TYPE_ACCEL,
+      vpad->accelorometer.acc.x * VPAD_ACC_TO_MPS2,
+      -vpad->accelorometer.acc.y * VPAD_ACC_TO_MPS2,
+      vpad->accelorometer.acc.z * VPAD_ACC_TO_MPS2);
+  }
+
+  if (motion_gyro_active) {
+    LiSendControllerMotionEvent(GAMEPAD_CONTROLLER_NUMBER, LI_MOTION_TYPE_GYRO,
+      -vpad->gyro.x * VPAD_GYRO_TO_DPS,
+      vpad->gyro.y * VPAD_GYRO_TO_DPS,
+      -vpad->gyro.z * VPAD_GYRO_TO_DPS);
+  }
+}
+
 void wiiu_input_init(void)
 {
 	KPADInit();
 	WPADEnableURCC(1);
+
+	set_motion_event_state_handler = set_motion_event_state;
 }
 
 void wiiu_input_update(void) {
@@ -121,6 +185,12 @@ void wiiu_input_update(void) {
 
   for (int i = 0; i < wiiu_input_num_controllers(); i++)
     gamepad_mask |= 1 << i;
+
+  // The arrival event has to be sent before any other event of this controller
+  if (enable_motion && !disable_gamepad && !gamepad_arrival_sent) {
+    send_gamepad_arrival(gamepad_mask);
+    gamepad_arrival_sent = 1;
+  }
 
   VPADStatus vpad;
   VPADReadError err;
@@ -167,6 +237,9 @@ void wiiu_input_update(void) {
       (vpad.hold & VPAD_BUTTON_ZR) ? 0xFF : 0,
       vpad.leftStick.x * INT16_MAX, vpad.leftStick.y * INT16_MAX,
       vpad.rightStick.x * INT16_MAX, vpad.rightStick.y * INT16_MAX);
+
+    if (enable_motion)
+      send_gamepad_motion(&vpad);
 
     VPADTouchData touch;
     VPADGetTPCalibratedPoint(VPAD_CHAN_0, &touch, &vpad.tpNormal);
@@ -393,6 +466,11 @@ void start_input_thread(void)
     free(stack);
     return;
   }
+
+  // Start reporting motion right away, the host can still turn it off again
+  gamepad_arrival_sent = 0;
+  motion_accel_active = enable_motion;
+  motion_gyro_active = enable_motion;
 
   thread_running = 1;
 
